@@ -32,7 +32,7 @@ data SlackUrlParts = SlackUrlParts
   , messageTs :: Text
   , threadTs :: Maybe Text
   }
-  deriving stock (Show)
+  deriving stock (Eq, Show)
 
 {- | Build a channel URL from a workspace subdomain (without @.slack.com@) and
 a conversation ID. Does not validate or escape either identifier.

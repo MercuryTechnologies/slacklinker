@@ -28,6 +28,7 @@ import Slacklinker.Linear.Webhook (handleLinearChannelMessage)
 import Slacklinker.Models
 import Slacklinker.Sender
 import Slacklinker.SplitUrl
+import Slacklinker.ZeroedTimestamp (resolveZeroedLink)
 import Web.Slack.Conversation (ConversationId (..))
 import Web.Slack.Experimental.Blocks
 import Web.Slack.Experimental.Events.Types
@@ -174,8 +175,12 @@ handleMessage msg teamId = do
       let blockLinks = concatMap (extractBlockLinks workspace.slackSubdomain) $ fromMaybe [] ev.blocks
           attachedLinks = concatMap (extractAttachedLinks workspace.slackSubdomain) $ mapMaybe decoded (fromMaybe [] ev.attachments)
           rawLinks = mconcat $ extractLinksFromJson workspace.slackSubdomain <$> maybe [] (map raw) ev.attachments
-          links = mergeLinkDestinations $ blockLinks <> attachedLinks <> mapMaybe splitSlackUrl rawLinks
+          extractedLinks = mergeLinkDestinations $ blockLinks <> attachedLinks <> mapMaybe splitSlackUrl rawLinks
           linkSource = extractableMessageToSlackUrlParts workspace.slackSubdomain ev
+
+      -- Resolving zeroed timestamps can make two links name the same thread,
+      -- so merge again afterwards.
+      links <- mergeLinkDestinations <$> mapMaybeM (resolveZeroedLink (workspaceMetaFromWorkspaceE workspaceE)) extractedLinks
 
       -- FIXME(evanr): The only IO these `record*` functions perform
       -- currently is database inserts, so I think they can/should be run in
