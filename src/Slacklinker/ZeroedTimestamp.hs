@@ -20,10 +20,9 @@ module Slacklinker.ZeroedTimestamp (
   secondWindow,
   ZeroedLink (..),
   classifyLink,
-  HistoryContinuation (..),
-  historyContinuation,
-  SecondMatch (..),
-  matchSecond,
+  DropReason (..),
+  Resolution (..),
+  resolveFromHistory,
   resolveZeroedLink,
 ) where
 
@@ -37,7 +36,7 @@ import Slacklinker.Sender.Internal (runSlackEither)
 import Slacklinker.Sender.Types (WorkspaceMeta (..))
 import Slacklinker.SplitUrl (SlackUrlParts (..), buildSlackUrl)
 import Web.Slack (conversationsHistory)
-import Web.Slack.Common (Cursor (..), Message (..))
+import Web.Slack.Common (Cursor (..), Message (..), SlackClientError)
 import Web.Slack.Conversation (HistoryReq (..), HistoryRsp (..), ResponseMetadata (..), mkHistoryReq)
 import Web.Slack.Types (SlackTimestamp (..))
 
@@ -108,7 +107,6 @@ withResolvedTimestamp zeroedLink resolvedTimestamp parts =
 data HistoryContinuation
   = LastPage
   | MorePages
-  deriving stock (Eq, Show)
 
 -- | Slack signals another page with a non-empty @next_cursor@.
 historyContinuation :: Maybe ResponseMetadata -> HistoryContinuation
@@ -117,26 +115,43 @@ historyContinuation metadata =
     Just ResponseMetadata {responseMetadataNextCursor = Just (Cursor nextCursor)} | not (null nextCursor) -> MorePages
     _ -> LastPage
 
--- | What Slack reported within the second a zeroed timestamp names.
-data SecondMatch
-  = MatchedOne Text
-  | MatchedNone
-  | MatchedSeveral
-  deriving stock (Eq, Show)
-
-{- | Decide from the message timestamps Slack reported within a second. A
-single message only counts as a match when Slack has no further page.
--}
-matchSecond :: HistoryContinuation -> [Text] -> SecondMatch
-matchSecond continuation timestamps =
-  case (continuation, timestamps) of
-    (MorePages, _) -> MatchedSeveral
-    (LastPage, [timestamp]) -> MatchedOne timestamp
-    (LastPage, []) -> MatchedNone
-    (LastPage, _) -> MatchedSeveral
-
 messageTimestamp :: Message -> Text
 messageTimestamp Message {messageTs = SlackTimestamp {slackTimestampTs}} = slackTimestampTs
+
+-- | Why a link with a zeroed timestamp was dropped.
+data DropReason
+  = HistoryUnavailable SlackClientError
+  | NoMessageInSecond
+  | SeveralMessagesInSecond
+  deriving stock (Eq, Show)
+
+-- | What a link with a zeroed timestamp resolves to.
+data Resolution
+  = Resolved SlackUrlParts
+  | Dropped DropReason
+  deriving stock (Eq, Show)
+
+{- | Decide what a link with a zeroed timestamp resolves to, given Slack's
+history for the second it names. A single message only counts as a match when
+Slack has no further page.
+-}
+resolveFromHistory :: ZeroedLink -> SlackUrlParts -> Either SlackClientError HistoryRsp -> Resolution
+resolveFromHistory zeroedLink parts historyResponse =
+  case historyResponse of
+    Left slackError -> Dropped (HistoryUnavailable slackError)
+    Right HistoryRsp {historyRspMessages, historyRspResponseMetadata} ->
+      case (historyContinuation historyRspResponseMetadata, historyRspMessages) of
+        (MorePages, _) -> Dropped SeveralMessagesInSecond
+        (LastPage, [onlyMessage]) -> Resolved (withResolvedTimestamp zeroedLink (messageTimestamp onlyMessage) parts)
+        (LastPage, []) -> Dropped NoMessageInSecond
+        (LastPage, _) -> Dropped SeveralMessagesInSecond
+
+describeDropReason :: DropReason -> Text
+describeDropReason reason =
+  case reason of
+    HistoryUnavailable slackError -> "could not read channel history: " <> pack (displayException slackError)
+    NoMessageInSecond -> "no message in that second"
+    SeveralMessagesInSecond -> "several messages in that second"
 
 {- | Resolve a link whose thread-deciding timestamp is zeroed to the one message
 Slack has in that second, or drop it. Other links are returned unchanged
@@ -154,16 +169,10 @@ resolveZeroedLink workspaceMeta parts =
               , historyReqLatest = Just searchWindow.latest
               , historyReqInclusive = True
               }
-          linkDescription = fromMaybe (tshow parts) (buildSlackUrl parts)
-          dropLink :: (HasApp n) => Text -> n (Maybe SlackUrlParts)
-          dropLink reason = do
-            logInfo $ "Dropping link with zeroed timestamp " <> linkDescription <> ": " <> reason
-            pure Nothing
       historyResponse <- runSlackEither workspaceMeta.token \slackConfig -> conversationsHistory slackConfig historyRequest
-      case historyResponse of
-        Left slackError -> dropLink $ "could not read channel history: " <> pack (displayException slackError)
-        Right HistoryRsp {historyRspMessages, historyRspResponseMetadata} ->
-          case matchSecond (historyContinuation historyRspResponseMetadata) (map messageTimestamp historyRspMessages) of
-            MatchedOne resolvedTimestamp -> pure (Just (withResolvedTimestamp zeroedLink resolvedTimestamp parts))
-            MatchedNone -> dropLink "no message in that second"
-            MatchedSeveral -> dropLink "several messages in that second"
+      case resolveFromHistory zeroedLink parts historyResponse of
+        Resolved resolvedParts -> pure (Just resolvedParts)
+        Dropped reason -> do
+          let linkDescription = fromMaybe (tshow parts) (buildSlackUrl parts)
+          logInfo $ "Dropping link with zeroed timestamp " <> linkDescription <> ": " <> describeDropReason reason
+          pure Nothing
