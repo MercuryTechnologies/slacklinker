@@ -1,9 +1,11 @@
 module Slacklinker.ZeroedTimestampSpec (spec) where
 
 import Slacklinker.SplitUrl (SlackUrlParts, splitSlackUrl)
-import Slacklinker.ZeroedTimestamp (SecondMatch (..), SecondWindow (..), ZeroedLink (..), ZeroedTimestamp, classifyLink, matchSecond, parseZeroedTimestamp, secondWindow)
+import Slacklinker.ZeroedTimestamp (HistoryContinuation (..), SecondMatch (..), SecondWindow (..), ZeroedLink (..), ZeroedTimestamp, classifyLink, historyContinuation, matchSecond, parseZeroedTimestamp, secondWindow)
 import Test.HUnit (assertFailure)
 import TestImport
+import Web.Slack.Common (Cursor (..))
+import Web.Slack.Conversation (ResponseMetadata (..))
 import Web.Slack.Types (SlackTimestamp (..))
 
 zeroedFixture :: Text -> IO ZeroedTimestamp
@@ -60,10 +62,20 @@ spec = do
 
   describe "matchSecond" do
     it "resolves to the only message in the second" do
-      matchSecond ["1797430746.181169"] `shouldBe` MatchedOne "1797430746.181169"
+      matchSecond LastPage ["1797430746.181169"] `shouldBe` MatchedOne "1797430746.181169"
 
     it "drops the link when the second has no messages" do
-      matchSecond [] `shouldBe` MatchedNone
+      matchSecond LastPage [] `shouldBe` MatchedNone
 
     it "drops the link when the second has several messages" do
-      matchSecond ["1797430746.181169", "1797430746.532001"] `shouldBe` MatchedSeveral
+      matchSecond LastPage ["1797430746.181169", "1797430746.532001"] `shouldBe` MatchedSeveral
+
+    it "drops the link when Slack has another page for the second" do
+      matchSecond MorePages ["1797430746.181169"] `shouldBe` MatchedSeveral
+
+  describe "historyContinuation" do
+    it "reads an empty next cursor as the last page" do
+      historyContinuation (Just ResponseMetadata {responseMetadataNextCursor = Just (Cursor "")}) `shouldBe` LastPage
+
+    it "reads a non-empty next cursor as more pages" do
+      historyContinuation (Just ResponseMetadata {responseMetadataNextCursor = Just (Cursor "bmV4dF90czoxNzk3")}) `shouldBe` MorePages

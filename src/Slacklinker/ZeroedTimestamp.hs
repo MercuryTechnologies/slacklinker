@@ -20,6 +20,8 @@ module Slacklinker.ZeroedTimestamp (
   secondWindow,
   ZeroedLink (..),
   classifyLink,
+  HistoryContinuation (..),
+  historyContinuation,
   SecondMatch (..),
   matchSecond,
   resolveZeroedLink,
@@ -35,8 +37,8 @@ import Slacklinker.Sender.Internal (runSlackEither)
 import Slacklinker.Sender.Types (WorkspaceMeta (..))
 import Slacklinker.SplitUrl (SlackUrlParts (..), buildSlackUrl)
 import Web.Slack (conversationsHistory)
-import Web.Slack.Common (Message (..))
-import Web.Slack.Conversation (HistoryReq (..), HistoryRsp (..), mkHistoryReq)
+import Web.Slack.Common (Cursor (..), Message (..))
+import Web.Slack.Conversation (HistoryReq (..), HistoryRsp (..), ResponseMetadata (..), mkHistoryReq)
 import Web.Slack.Types (SlackTimestamp (..))
 
 -- | A Slack timestamp whose fraction is @000000@, holding its whole seconds.
@@ -102,6 +104,19 @@ withResolvedTimestamp zeroedLink resolvedTimestamp parts =
     ZeroedThreadTimestamp _ -> parts {threadTs = Just resolvedTimestamp}
     ZeroedMessageTimestamp _ -> parts {messageTs = resolvedTimestamp}
 
+-- | Whether Slack has more messages in the requested window than the page it returned.
+data HistoryContinuation
+  = LastPage
+  | MorePages
+  deriving stock (Eq, Show)
+
+-- | Slack signals another page with a non-empty @next_cursor@.
+historyContinuation :: Maybe ResponseMetadata -> HistoryContinuation
+historyContinuation metadata =
+  case metadata of
+    Just ResponseMetadata {responseMetadataNextCursor = Just (Cursor nextCursor)} | not (null nextCursor) -> MorePages
+    _ -> LastPage
+
 -- | What Slack reported within the second a zeroed timestamp names.
 data SecondMatch
   = MatchedOne Text
@@ -109,13 +124,16 @@ data SecondMatch
   | MatchedSeveral
   deriving stock (Eq, Show)
 
--- | Decide from the message timestamps Slack reported within a second.
-matchSecond :: [Text] -> SecondMatch
-matchSecond timestamps =
-  case timestamps of
-    [timestamp] -> MatchedOne timestamp
-    [] -> MatchedNone
-    _ -> MatchedSeveral
+{- | Decide from the message timestamps Slack reported within a second. A
+single message only counts as a match when Slack has no further page.
+-}
+matchSecond :: HistoryContinuation -> [Text] -> SecondMatch
+matchSecond continuation timestamps =
+  case (continuation, timestamps) of
+    (MorePages, _) -> MatchedSeveral
+    (LastPage, [timestamp]) -> MatchedOne timestamp
+    (LastPage, []) -> MatchedNone
+    (LastPage, _) -> MatchedSeveral
 
 messageTimestamp :: Message -> Text
 messageTimestamp Message {messageTs = SlackTimestamp {slackTimestampTs}} = slackTimestampTs
@@ -144,8 +162,8 @@ resolveZeroedLink workspaceMeta parts =
       historyResponse <- runSlackEither workspaceMeta.token \slackConfig -> conversationsHistory slackConfig historyRequest
       case historyResponse of
         Left slackError -> dropLink $ "could not read channel history: " <> pack (displayException slackError)
-        Right HistoryRsp {historyRspMessages} ->
-          case matchSecond (map messageTimestamp historyRspMessages) of
+        Right HistoryRsp {historyRspMessages, historyRspResponseMetadata} ->
+          case matchSecond (historyContinuation historyRspResponseMetadata) (map messageTimestamp historyRspMessages) of
             MatchedOne resolvedTimestamp -> pure (Just (withResolvedTimestamp zeroedLink resolvedTimestamp parts))
             MatchedNone -> dropLink "no message in that second"
             MatchedSeveral -> dropLink "several messages in that second"
