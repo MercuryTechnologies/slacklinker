@@ -284,6 +284,17 @@ spec = do
             threads <- runDB $ selectList [RepliedThreadWorkspaceId ==. wsId] []
             liftIO $ length threads `shouldBe` 0
 
+  withApp $ describe "Links with zeroed timestamps" do
+    it "does not record a link whose message Slack cannot confirm" \app -> do
+      -- The test workspace's token is fake, so reading channel history fails.
+      -- The link must be dropped rather than recorded with a timestamp that
+      -- would make the reply land at the top level of the channel.
+      runAppM app do
+        (wsId, teamId) <- createWorkspace
+        void $ doLink teamId ts1 "https://jadeapptesting.slack.com/archives/C045V0VJT16/p1665014817000000"
+        threads <- runDB $ selectList [RepliedThreadWorkspaceId ==. wsId] []
+        liftIO $ length threads `shouldBe` 0
+
 -- Decode the wire representation so tests cover both the dependency's parser
 -- and extraction, including the separate attachment decoding path.
 decodeMessage :: [Value] -> [Value] -> IO MessageEvent
